@@ -28,4 +28,7 @@ def get(path: str, params: dict[str, Any] | None = None) -> Any:
 def post(path: str, json: dict[str, Any]) -> Any:
     with _client() as c:
         r = c.post(path, json=json)
-    return r.json() if r.content else {}
+    body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    if r.status_code >= 400:
+        raise BackendError(body.get("message") or f"backend returned {r.status_code}")
+    return body

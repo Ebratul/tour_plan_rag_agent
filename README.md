@@ -5,7 +5,8 @@ The travel assistant behind the TourPlan BD chatbot. It is a FastAPI service wit
 ```
 frontend ──► backend /api/v1/chatbot/message ──► rag_agent /chat
                                                    ├─ LangGraph agent (OpenAI compatible LLM, e.g. OpenRouter free models)
-                                                   ├─ tools → backend public API (hotels, buses, today's food, destinations)
+                                                   ├─ tools → backend public API (hotels, rooms, buses, seats, today's food, shops, planner)
+                                                   ├─ propose tools → backend /chat-actions/propose (traveller confirms)
                                                    └─ search_knowledge → pgvector (fastembed or API embeddings)
 ```
 
@@ -34,13 +35,13 @@ Changing the embedding model or the chunk size needs **Admin › AI assistant �
 | POST | `/ingest` | rebuild the knowledge index from backend content and admin knowledge docs |
 | POST | `/retrieve` | debug search over the index |
 
-The agent cannot book or pay. It returns cards (hotel, bus, food) and the user books on the website. Errors are sent to the backend Log table, so they appear on **Admin › Logs**. If a model has no tool calling, the agent falls back to plain RAG.
+The agent never books or pays by itself. It returns link cards (hotel, bus, food, shop, plan), and for bookings it calls `propose_bus_booking`, `propose_hotel_booking` or `propose_trip_plan`. These create a pending request on the backend and return an **action card**; nothing happens until the traveller presses **Confirm** in the chat. The user id comes from the server request, never from the model, and a logged-out traveller is asked to log in. Errors are sent to the backend Log table, so they appear on **Admin › Logs**. If a model has no tool calling, the agent falls back to plain RAG.
 
 ## Run
 ```bash
 cp .env.example .env    # BACKEND_URL, INTERNAL_API_KEY (same as backend), DATABASE_URL (pgvector)
 uv sync
 uv run uvicorn app.main:app --reload --port 8000
-uv run pytest
+uv run pytest           # set TEST_USER_ID to a real user id to also run the proposal test
 ```
 The first ingest downloads the fastembed model (about 220 MB) into `local_cache/`.

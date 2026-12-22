@@ -65,7 +65,7 @@ def chat(message: str, session_id: str, locale: str, user: dict | None) -> dict:
     cfg = get_config()
     if len(message) > cfg.max_input_chars:
         message = message[: cfg.max_input_chars]
-    run_config = {"configurable": {"thread_id": session_id, "locale": locale, "user_name": (user or {}).get("name")}, "recursion_limit": 12}
+    run_config = {"configurable": {"thread_id": session_id, "locale": locale, "user_name": (user or {}).get("name"), "user_id": (user or {}).get("id")}, "recursion_limit": 16}
     try:
         state = graph.invoke({"messages": [HumanMessage(content=message)]}, run_config)
     except Exception as exc:

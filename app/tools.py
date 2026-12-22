@@ -3,6 +3,7 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from . import backend_client
@@ -45,7 +46,7 @@ def search_hotels(destination: str = "coxs-bazar", max_price_per_night: int | No
     params = {"destinationId": dest["id"], "maxPrice": max_price_per_night, "guests": guests, "sortBy": sort, "sortOrder": "asc" if sort == "price" else "desc", "limit": 5}
     data = backend_client.get("/hotels", params)["data"]
     cards = [{"type": "hotel", "id": h["id"], "title": _t(h["name"]), "subtitle": f"{h['starRating']}★ · {h['address']}", "price": h.get("minPrice"), "image": (h.get("images") or [None])[0], "href": f"/hotels/{h['slug']}"} for h in data]
-    text = "\n".join(f"- {_t(h['name'])}: {h['starRating']} star, rating {h['avgRating']}, from {h.get('minPrice')} BDT/night, {h['address']}. Amenities: {', '.join(h['amenities'][:5])}." for h in data)
+    text = "\n".join(f"- {_t(h['name'])} (hotel slug {h['slug']}): {h['starRating']} star, rating {h['avgRating']}, from {h.get('minPrice')} BDT/night, {h['address']}. Amenities: {', '.join(h['amenities'][:5])}." for h in data)
     return text or f"No hotels found in {_t(dest['name'])} for these filters.", cards
 
 
@@ -62,7 +63,7 @@ def search_bus_trips(from_district: str, to_district: str, travel_date: str) -> 
         }
         for t in data
     ]
-    text = "\n".join(f"- {t['bus']['operator']['name']} {t['bus']['type']} departs {t['departureAt']} (UTC) from {t['boardingPoint']}, arrives {t['arrivalAt']}, fare {t['fare']} BDT, {t['availableSeats']} seats left." for t in data)
+    text = "\n".join(f"- trip id {t['id']}: {t['bus']['operator']['name']} {t['bus']['type']} departs {t['departureAt']} (UTC) from {t['boardingPoint']}, arrives {t['arrivalAt']}, fare {t['fare']} BDT, {t['availableSeats']} seats left." for t in data)
     return text or f"No buses from {frm} to {to} on {travel_date}.", cards
 
 
@@ -144,10 +145,71 @@ def plan_trip(destination: str, start_date: str, end_date: str, travellers: int 
     return "\n".join(lines), [card]
 
 
+def _user_id(config: RunnableConfig | None) -> str | None:
+    """The signed-in traveller, set by the server for this chat. Never taken from the model."""
+    return ((config or {}).get("configurable") or {}).get("user_id")
+
+
+@tool
+def bus_seats(trip_id: str) -> str:
+    """List the free seats on a bus trip (trip id from search_bus_trips). Use it before proposing a bus booking."""
+    data = backend_client.get(f"/bus-trips/{trip_id}/seats")["data"]
+    free = [s["seatNo"] for row in data["layout"] for s in row if not s["booked"]]
+    return f"{len(free)} free seats: {', '.join(free[:60])}" if free else "No free seats on this trip."
+
+
+@tool
+def hotel_rooms(hotel_slug: str, check_in: str, check_out: str) -> str:
+    """List the rooms of a hotel with room id, capacity, price per night and free units for the dates (YYYY-MM-DD). Use it before proposing a hotel booking."""
+    hotel = backend_client.get(f"/hotels/{_slug(hotel_slug)}")["data"]
+    lines = []
+    for r in hotel.get("rooms", []):
+        free = backend_client.get(f"/rooms/{r['id']}/availability", {"checkIn": check_in, "checkOut": check_out})["data"]["available"]
+        lines.append(f"- room id {r['id']}: {_t(r['title'])}, fits {r['capacity']}, {r['pricePerNight']} BDT/night, {free} free")
+    return f"{_t(hotel['name'])} rooms for {check_in} to {check_out}:\n" + "\n".join(lines) if lines else "This hotel has no rooms listed."
+
+
+def _propose(body: dict, config: RunnableConfig | None) -> tuple[str, list]:
+    user_id = _user_id(config)
+    if not user_id:
+        return "The traveller is not logged in. Ask them to log in first, then try again. Nothing was booked.", []
+    try:
+        card = backend_client.post("/chat-actions/propose", {**body, "userId": user_id})["data"]
+    except backend_client.BackendError as err:
+        return f"Could not prepare the booking: {err}. Nothing was booked.", []
+    return (
+        f"A booking request is ready for {card['total']:,} BDT. It is NOT booked yet: the traveller must press Confirm on the card within 15 minutes. "
+        "Tell them that in one short sentence.",
+        [card],
+    )
+
+
+@tool(response_format="content_and_artifact")
+def propose_bus_booking(trip_id: str, seats: list[str], phone: str = "", config: RunnableConfig = None) -> tuple[str, list]:  # type: ignore[assignment]
+    """Prepare a bus ticket for the traveller to confirm. seats are labels like A1, B2 from bus_seats. phone is only needed if the traveller gives one.
+    This does not book: the traveller confirms on the card."""
+    return _propose({"kind": "BUS_TICKET", "tripId": trip_id, "seats": [x.strip().upper() for x in seats], **({"phone": phone} if phone else {})}, config)
+
+
+@tool(response_format="content_and_artifact")
+def propose_hotel_booking(room_id: str, check_in: str, check_out: str, guests: int, rooms: int = 1, config: RunnableConfig = None) -> tuple[str, list]:  # type: ignore[assignment]
+    """Prepare a hotel booking for the traveller to confirm. room_id comes from hotel_rooms; dates are YYYY-MM-DD.
+    This does not book: the traveller confirms on the card."""
+    return _propose({"kind": "HOTEL_BOOKING", "roomId": room_id, "checkIn": check_in, "checkOut": check_out, "guests": guests, "units": rooms}, config)
+
+
+@tool(response_format="content_and_artifact")
+def propose_trip_plan(destination: str, start_date: str, end_date: str, travellers: int = 2, budget: int = 0, origin_district: str = "dhaka", config: RunnableConfig = None) -> tuple[str, list]:  # type: ignore[assignment]
+    """Prepare to save a trip plan to the traveller's account (they confirm on the card). Use after plan_trip when they want to keep it."""
+    travellers = max(1, min(int(travellers), 20))
+    total = int(budget) if budget and budget >= 1000 else travellers * 12000
+    return _propose({"kind": "TOUR_PLAN", "origin": origin_district, "destination": _slug(destination), "startDate": start_date, "endDate": end_date, "travellers": travellers, "budget": total}, config)
+
+
 @tool
 def today_date() -> str:
     """Today's date in Bangladesh (YYYY-MM-DD). Use it to resolve words like today, tomorrow or this Friday."""
     return datetime.now(ZoneInfo("Asia/Dhaka")).date().isoformat()
 
 
-TOOLS = [search_knowledge, search_destinations, search_hotels, search_bus_trips, search_food_today, search_shops, plan_trip, estimate_trip_budget, today_date]
+TOOLS = [search_knowledge, search_destinations, search_hotels, hotel_rooms, search_bus_trips, bus_seats, search_food_today, search_shops, plan_trip, estimate_trip_budget, today_date, propose_bus_booking, propose_hotel_booking, propose_trip_plan]

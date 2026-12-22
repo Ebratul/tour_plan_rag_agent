@@ -63,3 +63,34 @@ def test_plan_trip_returns_a_plan_card():
 def test_plan_trip_explains_bad_dates():
     msg = plan_trip.invoke({"type": "tool_call", "id": "5", "name": "plan_trip", "args": {"destination": "coxs-bazar", "start_date": "2020-01-05", "end_date": "2020-01-03"}})
     assert msg.artifact == [] and "Could not build a plan" in msg.content
+
+
+def test_propose_needs_login():
+    from app.tools import propose_hotel_booking
+    msg = propose_hotel_booking.invoke({"type": "tool_call", "id": "9", "name": "propose_hotel_booking", "args": {"room_id": "x", "check_in": "2027-01-10", "check_out": "2027-01-11", "guests": 1}})
+    assert "not logged in" in msg.content
+    assert msg.artifact == []
+
+
+def test_propose_tools_hide_user_id_from_model():
+    from app.tools import propose_bus_booking, propose_hotel_booking, propose_trip_plan
+    for t in (propose_bus_booking, propose_hotel_booking, propose_trip_plan):
+        props = t.tool_call_schema.model_json_schema()["properties"]
+        assert "config" not in props and "user_id" not in props and "userId" not in props
+
+
+@needs_backend
+def test_propose_bus_booking_returns_action_card_and_books_nothing():
+    from app.tools import propose_bus_booking, bus_seats
+    trips = httpx.get(f"{get_settings().backend_url}/api/v1/bus-trips", params={"limit": 1, "sortBy": "departureAt", "sortOrder": "desc"}).json()["data"]
+    trip = trips[0]["id"]
+    seats = bus_seats.invoke({"trip_id": trip})
+    seat = seats.split(": ")[1].split(", ")[-1]
+    user = httpx.get(f"{get_settings().backend_url}/health").json()  # noqa: F841 backend reachable
+    import os
+    uid = os.environ.get("TEST_USER_ID")
+    if not uid:
+        pytest.skip("TEST_USER_ID not set")
+    msg = propose_bus_booking.invoke({"type": "tool_call", "id": "8", "name": "propose_bus_booking", "args": {"trip_id": trip, "seats": [seat], "phone": "01711000001"}}, config={"configurable": {"user_id": uid}})
+    assert msg.artifact and msg.artifact[0]["type"] == "action"
+    assert msg.artifact[0]["status"] == "PENDING"
