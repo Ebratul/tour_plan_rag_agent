@@ -82,6 +82,21 @@ def search_food_today(kind: str = "all", query: str = "") -> tuple[str, list]:
     return "\n".join(lines) or "Nothing is on today's menu yet.", cards[:8]
 
 
+@tool(response_format="content_and_artifact")
+def search_shops(query: str = "") -> tuple[str, list]:
+    """Local shops and their products (souvenirs, dry fish, handicraft, clothing) with price and stock. Use for shopping questions."""
+    cards, lines = [], []
+    for p in backend_client.get("/products", {"searchTerm": query, "limit": 8})["data"]:
+        stock = "in stock" if p["stock"] > 0 else "out of stock"
+        lines.append(f"- {_t(p['name'])} at {_t(p['shop']['name'])}, {p['price']} BDT, {stock}.")
+        cards.append({"type": "shop", "id": p["id"], "title": _t(p["name"]), "subtitle": _t(p["shop"]["name"]), "price": p["price"], "image": (p.get("images") or [None])[0], "href": f"/shops/{p['shop']['slug']}"})
+    if not lines:
+        for s in backend_client.get("/shops", {"searchTerm": query, "limit": 6})["data"]:
+            lines.append(f"- {_t(s['name'])} ({s['category']}) at {s['address']}.")
+            cards.append({"type": "shop", "id": s["id"], "title": _t(s["name"]), "subtitle": s["category"], "image": (s.get("images") or [None])[0], "href": f"/shops/{s['slug']}"})
+    return "\n".join(lines) or "No shops or products found.", cards
+
+
 @tool
 def estimate_trip_budget(days: int, travellers: int, hotel_price_per_night: int, bus_fare_per_person: int, food_per_person_per_day: int = 700, local_transport_per_day: int = 800) -> str:
     """Estimate a total trip budget in BDT. bus_fare_per_person is one way; the estimate includes the return bus. Rooms assume two travellers per room."""
@@ -105,4 +120,4 @@ def today_date() -> str:
     return datetime.now(ZoneInfo("Asia/Dhaka")).date().isoformat()
 
 
-TOOLS = [search_knowledge, search_destinations, search_hotels, search_bus_trips, search_food_today, estimate_trip_budget, today_date]
+TOOLS = [search_knowledge, search_destinations, search_hotels, search_bus_trips, search_food_today, search_shops, estimate_trip_budget, today_date]

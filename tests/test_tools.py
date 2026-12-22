@@ -3,7 +3,7 @@ import httpx
 import pytest
 
 from app.config import get_settings
-from app.tools import estimate_trip_budget, search_bus_trips, search_food_today, search_hotels, _slug
+from app.tools import estimate_trip_budget, search_bus_trips, search_food_today, search_hotels, search_shops, _slug
 
 
 def backend_up() -> bool:
@@ -42,3 +42,10 @@ def test_search_food_today():
 def test_search_bus_no_results_is_graceful():
     msg = search_bus_trips.invoke({"type": "tool_call", "id": "3", "name": "search_bus_trips", "args": {"from_district": "dhaka", "to_district": "coxs-bazar", "travel_date": "2001-01-01"}})
     assert "No buses" in msg.content
+
+
+@needs_backend
+def test_search_shops_finds_dry_fish():
+    msg = search_shops.invoke({"type": "tool_call", "id": "3", "name": "search_shops", "args": {"query": "shutki"}})
+    assert msg.artifact and msg.artifact[0]["type"] == "shop"
+    assert "BDT" in msg.content
