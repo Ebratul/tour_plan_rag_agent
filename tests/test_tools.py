@@ -3,7 +3,7 @@ import httpx
 import pytest
 
 from app.config import get_settings
-from app.tools import estimate_trip_budget, search_bus_trips, search_food_today, search_hotels, search_shops, _slug
+from app.tools import plan_trip, estimate_trip_budget, search_bus_trips, search_food_today, search_hotels, search_shops, _slug
 
 
 def backend_up() -> bool:
@@ -49,3 +49,17 @@ def test_search_shops_finds_dry_fish():
     msg = search_shops.invoke({"type": "tool_call", "id": "3", "name": "search_shops", "args": {"query": "shutki"}})
     assert msg.artifact and msg.artifact[0]["type"] == "shop"
     assert "BDT" in msg.content
+
+
+def test_plan_trip_returns_a_plan_card():
+    from datetime import date, timedelta
+    start = (date.today() + timedelta(days=4)).isoformat()
+    end = (date.today() + timedelta(days=7)).isoformat()
+    msg = plan_trip.invoke({"type": "tool_call", "id": "4", "name": "plan_trip", "args": {"destination": "coxs-bazar", "start_date": start, "end_date": end, "travellers": 2, "budget": 30000}})
+    assert msg.artifact and msg.artifact[0]["type"] == "plan"
+    assert "Day 1" in msg.content and "Estimated total" in msg.content
+
+
+def test_plan_trip_explains_bad_dates():
+    msg = plan_trip.invoke({"type": "tool_call", "id": "5", "name": "plan_trip", "args": {"destination": "coxs-bazar", "start_date": "2020-01-05", "end_date": "2020-01-03"}})
+    assert msg.artifact == [] and "Could not build a plan" in msg.content

@@ -114,10 +114,40 @@ def estimate_trip_budget(days: int, travellers: int, hotel_price_per_night: int,
     return "\n".join(lines)
 
 
+@tool(response_format="content_and_artifact")
+def plan_trip(destination: str, start_date: str, end_date: str, travellers: int = 2, budget: int = 0, origin_district: str = "dhaka") -> tuple[str, list]:
+    """Build a full trip plan: bus there, value-ranked hotels, a day by day plan with famous local food, bus back and a budget split.
+    destination is a destination slug such as coxs-bazar or bandarban; origin_district is a district slug such as dhaka or chattogram.
+    Dates are YYYY-MM-DD: start_date is the first day at the destination, end_date the last day. budget is the total in BDT (0 = about 12,000 per traveller).
+    This only suggests; it books nothing. Show the user the plan card so they can save it and book."""
+    travellers = max(1, min(int(travellers), 20))
+    total = int(budget) if budget and budget >= 1000 else travellers * 12000
+    body = {"origin": origin_district, "destination": _slug(destination), "startDate": start_date, "endDate": end_date, "travellers": travellers, "budget": total, "preferences": []}
+    try:
+        s = backend_client.post("/tour-plans/suggest", body)["data"]
+    except Exception as err:  # the backend explains bad dates or places in its message
+        return f"Could not build a plan: {err}", []
+    sel = s["selection"]
+    out = next((o for o in s["outbound"] if o["tripId"] == sel["outboundTripId"]), None)
+    back = next((o for o in s["inbound"] if o["tripId"] == sel["returnTripId"]), None)
+    stay = next((h for h in s["hotels"] if h["roomId"] == sel["roomId"]), None)
+    b = s["breakdown"]
+    lines = [f"Plan: {_t(s['origin']['name'])} to {_t(s['destination']['name'])}, {s['startDate']} to {s['endDate']} ({s['nights']} nights), {travellers} travellers."]
+    lines.append(f"Bus there: {out['operator']} {out['busType']} leaving {out['departureAt']}, {out['total']:,} BDT for all." if out else "Bus there: none found for that day.")
+    lines.append(f"Stay: {_t(stay['name'])}, {_t(stay['roomTitle'])} x{stay['units']}, {stay['stayCost']:,} BDT." if stay else "Stay: no free room for these dates.")
+    lines.append(f"Bus back: {back['operator']} {back['busType']} leaving {back['departureAt']}, {back['total']:,} BDT." if back else "Bus back: none found for that day.")
+    for d in s["itinerary"]:
+        lines.append(f"Day {d['day']} ({d['date']}): " + "; ".join(f"{i['time']} {_t(i['title'])}" for i in d["items"]))
+    lines.append(f"Budget {b['budget']:,} BDT. Estimated total {b['total']:,} BDT (bus {b['transport']:,}, stay {b['stay']:,}, food {b['food']:,}, tickets and rides {b['activities']:,}, buffer {b['buffer']:,}). " + ("Over budget." if b["overBudget"] else f"{b['remaining']:,} BDT left."))
+    href = f"/plan?origin={s['origin']['slug']}&destination={s['destination']['slug']}&start={s['startDate']}&end={s['endDate']}&travellers={travellers}&budget={total}"
+    card = {"type": "plan", "id": f"plan-{s['destination']['slug']}-{s['startDate']}", "title": f"{_t(s['destination']['name'])} · {s['nights'] + 1} days", "subtitle": f"{s['startDate']} → {s['endDate']} · {travellers} travellers", "price": b["total"], "image": s["destination"].get("coverImage"), "href": href}
+    return "\n".join(lines), [card]
+
+
 @tool
 def today_date() -> str:
     """Today's date in Bangladesh (YYYY-MM-DD). Use it to resolve words like today, tomorrow or this Friday."""
     return datetime.now(ZoneInfo("Asia/Dhaka")).date().isoformat()
 
 
-TOOLS = [search_knowledge, search_destinations, search_hotels, search_bus_trips, search_food_today, search_shops, estimate_trip_budget, today_date]
+TOOLS = [search_knowledge, search_destinations, search_hotels, search_bus_trips, search_food_today, search_shops, plan_trip, estimate_trip_budget, today_date]
