@@ -1,0 +1,108 @@
+"""Tools the agent can call. Each one reads real data from the backend; none of them can book or pay."""
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from langchain_core.tools import tool
+
+from . import backend_client
+from .runtime_config import get_config
+from .vectorstore import retrieve
+
+
+def _t(v: object) -> str:
+    if isinstance(v, dict):
+        return str(v.get("en") or v.get("bn") or "")
+    return str(v or "")
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower().replace("'", "")).strip("-")
+
+
+@tool(response_format="content_and_artifact")
+def search_knowledge(query: str) -> tuple[str, list]:
+    """Search the travel guide: destinations, attractions, famous foods and where to eat them, hotels, restaurants, tips and budgets. Use it for any general travel question."""
+    hits = retrieve(get_config(), query)
+    if not hits:
+        return "No guide content found.", []
+    return "\n\n".join(f"[{h['type']}] {h['title']}: {h['text']}" for h in hits), []
+
+
+@tool(response_format="content_and_artifact")
+def search_destinations(query: str = "") -> tuple[str, list]:
+    """List tourist destinations in Bangladesh, optionally filtered by a name."""
+    data = backend_client.get("/destinations", {"searchTerm": query, "limit": 8})["data"]
+    cards = [{"type": "destination", "id": d["id"], "title": _t(d["name"]), "subtitle": _t(d.get("summary"))[:90], "image": d.get("coverImage"), "price": d.get("avgBudgetPerDay"), "href": f"/destinations/{d['slug']}"} for d in data]
+    text = "\n".join(f"- {_t(d['name'])} (slug {d['slug']}): {_t(d.get('summary'))} Budget about {d.get('avgBudgetPerDay')} BDT/day." for d in data)
+    return text or "No destinations found.", cards
+
+
+@tool(response_format="content_and_artifact")
+def search_hotels(destination: str = "coxs-bazar", max_price_per_night: int | None = None, guests: int | None = None, sort: str = "value") -> tuple[str, list]:
+    """Find approved hotels at a destination. sort is one of value (best value for money), price (cheapest first) or rating. Prices are BDT per night."""
+    dest = backend_client.get(f"/destinations/{_slug(destination)}")["data"]
+    params = {"destinationId": dest["id"], "maxPrice": max_price_per_night, "guests": guests, "sortBy": sort, "sortOrder": "asc" if sort == "price" else "desc", "limit": 5}
+    data = backend_client.get("/hotels", params)["data"]
+    cards = [{"type": "hotel", "id": h["id"], "title": _t(h["name"]), "subtitle": f"{h['starRating']}★ · {h['address']}", "price": h.get("minPrice"), "image": (h.get("images") or [None])[0], "href": f"/hotels/{h['slug']}"} for h in data]
+    text = "\n".join(f"- {_t(h['name'])}: {h['starRating']} star, rating {h['avgRating']}, from {h.get('minPrice')} BDT/night, {h['address']}. Amenities: {', '.join(h['amenities'][:5])}." for h in data)
+    return text or f"No hotels found in {_t(dest['name'])} for these filters.", cards
+
+
+@tool(response_format="content_and_artifact")
+def search_bus_trips(from_district: str, to_district: str, travel_date: str) -> tuple[str, list]:
+    """Find scheduled buses between two districts on a date (YYYY-MM-DD). District examples: dhaka, chattogram, coxs-bazar, bandarban, sylhet."""
+    frm, to = _slug(from_district), _slug(to_district)
+    data = backend_client.get("/bus-trips", {"from": frm, "to": to, "date": travel_date, "limit": 6})["data"]
+    cards = [
+        {
+            "type": "bus", "id": t["id"], "title": f"{t['bus']['operator']['name']} · {t['bus']['type'].replace('_', ' ')}",
+            "subtitle": f"{t['departureAt'][11:16]} UTC departure · {t['availableSeats']} seats left", "price": t["fare"],
+            "href": f"/bus?from={frm}&to={to}&date={travel_date}&trip={t['id']}",
+        }
+        for t in data
+    ]
+    text = "\n".join(f"- {t['bus']['operator']['name']} {t['bus']['type']} departs {t['departureAt']} (UTC) from {t['boardingPoint']}, arrives {t['arrivalAt']}, fare {t['fare']} BDT, {t['availableSeats']} seats left." for t in data)
+    return text or f"No buses from {frm} to {to} on {travel_date}.", cards
+
+
+@tool(response_format="content_and_artifact")
+def search_food_today(kind: str = "all", query: str = "") -> tuple[str, list]:
+    """Food available today. kind is all, restaurant or homemade. Homemade dishes are cooked by local families."""
+    cards, lines = [], []
+    if kind in ("all", "homemade"):
+        for d in backend_client.get("/dishes", {"today": "true", "searchTerm": query, "limit": 8})["data"]:
+            left = d["maxPortions"] - d["soldPortions"]
+            lines.append(f"- Homemade {_t(d['name'])} by {_t(d['kitchen']['name'])}, {d['price']} BDT, {left} portions left ({d['mealType'].lower()}).")
+            cards.append({"type": "kitchen", "id": d["id"], "title": _t(d["name"]), "subtitle": f"{_t(d['kitchen']['name'])} · {left} left", "price": d["price"], "image": d.get("image"), "href": f"/food/kitchens/{d['kitchen']['slug']}"})
+    if kind in ("all", "restaurant"):
+        for m in backend_client.get("/menu-items", {"today": "true", "searchTerm": query, "limit": 8})["data"]:
+            lines.append(f"- {_t(m['name'])} at {_t(m['restaurant']['name'])}, {m['price']} BDT.")
+            cards.append({"type": "food", "id": m["id"], "title": _t(m["name"]), "subtitle": _t(m["restaurant"]["name"]), "price": m["price"], "image": m.get("image"), "href": f"/food/restaurants/{m['restaurant']['slug']}"})
+    return "\n".join(lines) or "Nothing is on today's menu yet.", cards[:8]
+
+
+@tool
+def estimate_trip_budget(days: int, travellers: int, hotel_price_per_night: int, bus_fare_per_person: int, food_per_person_per_day: int = 700, local_transport_per_day: int = 800) -> str:
+    """Estimate a total trip budget in BDT. bus_fare_per_person is one way; the estimate includes the return bus. Rooms assume two travellers per room."""
+    nights = max(days - 1, 1)
+    rooms = max(1, -(-travellers // 2))
+    parts = {
+        "bus (both ways)": bus_fare_per_person * 2 * travellers,
+        "hotel": hotel_price_per_night * nights * rooms,
+        "food": food_per_person_per_day * days * travellers,
+        "local transport": local_transport_per_day * days,
+    }
+    subtotal = sum(parts.values())
+    buffer = round(subtotal * 0.1)
+    lines = [f"{k}: {v:,} BDT" for k, v in parts.items()] + [f"buffer 10%: {buffer:,} BDT", f"total: {subtotal + buffer:,} BDT"]
+    return "\n".join(lines)
+
+
+@tool
+def today_date() -> str:
+    """Today's date in Bangladesh (YYYY-MM-DD). Use it to resolve words like today, tomorrow or this Friday."""
+    return datetime.now(ZoneInfo("Asia/Dhaka")).date().isoformat()
+
+
+TOOLS = [search_knowledge, search_destinations, search_hotels, search_bus_trips, search_food_today, estimate_trip_budget, today_date]
